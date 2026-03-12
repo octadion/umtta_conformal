@@ -175,8 +175,7 @@ def run_corruption_eval(
             },
         }
 
-        # Extract + cache logits
-        cached = {}
+        seed_results = {}
         for method in methods:
             cfg = method_configs[method]
             print(f"\n  Extracting: {method}")
@@ -187,50 +186,33 @@ def run_corruption_eval(
                 tta_method=cfg["tta_method"], tta_params=cfg["tta_params"],
                 batch_size=batch_size,
             )
+            cal_logits = cal_ds.tensors[0].numpy()
+            cal_labels = cal_ds.tensors[1].numpy().astype(int)
+            del cal_ds
+
             test_ds = get_tta_logits_dataset(
                 model, corrupt_dataset, NUM_AUGMENTATIONS,
                 tta_method=cfg["tta_method"], tta_params=cfg["tta_params"],
                 batch_size=batch_size,
             )
+            test_logits = test_ds.tensors[0].numpy()
+            test_labels = test_ds.tensors[1].numpy().astype(int)
+            del test_ds
 
-            # Save to disk
-            torch.save({"logits": cal_ds.tensors[0], "labels": cal_ds.tensors[1]},
-                       os.path.join(seed_dir, f"{method}_cal.pt"))
-            torch.save({"logits": test_ds.tensors[0], "labels": test_ds.tensors[1]},
-                       os.path.join(seed_dir, f"{method}_test.pt"))
-
-            cached[method] = {
-                "cal_logits": cal_ds.tensors[0].numpy(),
-                "cal_labels": cal_ds.tensors[1].numpy().astype(int),
-                "test_logits": test_ds.tensors[0].numpy(),
-                "test_labels": test_ds.tensors[1].numpy().astype(int),
-            }
             print(f"    Done ({time.time()-t0:.1f}s)")
 
-        # Extract temperature
-        temperature = extract_temperature(
-            model,
-            tdata.TensorDataset(
-                torch.from_numpy(cached["baseline"]["cal_logits"]),
-                torch.from_numpy(cached["baseline"]["cal_labels"]).long(),
-            ),
-            alpha=0.05, batch_size=batch_size,
-        )
-        print(f"\n  Temperature: {temperature:.6f}")
+            # Per-method temperature
+            method_temp = float(extract_temperature(
+                model,
+                tdata.TensorDataset(
+                    torch.from_numpy(cal_logits),
+                    torch.from_numpy(cal_labels).long(),
+                ),
+                alpha=0.05, batch_size=batch_size,
+            ))
+            print(f"    Temperature: {method_temp:.6f}")
 
-        # ---- Phase B: Evaluate all combinations ----
-        print(f"\n{'=' * 70}")
-        print(f"[Seed {seed}] Phase B: Evaluate")
-        print(f"{'=' * 70}")
-
-        seed_results = {}
-
-        for method in methods:
-            cal_logits = cached[method]["cal_logits"]
-            cal_labels = cached[method]["cal_labels"]
-            test_logits = cached[method]["test_logits"]
-            test_labels = cached[method]["test_labels"]
-            confidence_scores = compute_confidence_scores(test_logits, temperature)
+            confidence_scores = compute_confidence_scores(test_logits, method_temp)
 
             method_results = {}
 
@@ -242,7 +224,7 @@ def run_corruption_eval(
                 score_results = {}
 
                 for alpha in alpha_values:
-                    engine = ConformalEngine(score_fn, alpha=alpha, temperature=temperature)
+                    engine = ConformalEngine(score_fn, alpha=alpha, temperature=method_temp)
                     engine.calibrate(cal_logits, cal_labels)
                     result = engine.evaluate(test_logits, test_labels)
                     summary = engine.summary(result)
@@ -259,8 +241,16 @@ def run_corruption_eval(
                         confidence_scores=confidence_scores, verbose=False,
                     )
 
+    
+                    from types import SimpleNamespace
+                    slim_result = SimpleNamespace(
+                        set_sizes=result.set_sizes,
+                        covered=result.covered,
+                    )
+                    del result
+
                     score_results[alpha] = {
-                        "result": result,
+                        "result": slim_result,
                         "summary": summary,
                         "conditional": cond_report,
                     }
@@ -273,6 +263,11 @@ def run_corruption_eval(
 
                 method_results[score_name] = score_results
             seed_results[method] = method_results
+
+            del cal_logits, cal_labels, test_logits, test_labels
+            del confidence_scores
+            import gc; gc.collect()
+
         all_results[seed] = seed_results
 
     print(f"\n{'#' * 75}")
@@ -342,6 +337,14 @@ def run_corruption_eval(
 
     with open(os.path.join(save_dir, "summary.json"), "w") as f:
         json.dump(summary_rows, f, indent=2)
+
+    if os.path.isdir("/content/drive/MyDrive"):
+        import shutil
+        drive_dir = "/content/drive/MyDrive/umtta_imagenetc_results"
+        os.makedirs(drive_dir, exist_ok=True)
+        drive_summary = os.path.join(drive_dir, f"{corruption_name}_summary.json")
+        shutil.copy2(os.path.join(save_dir, "summary.json"), drive_summary)
+        print(f"  Summary saved to {drive_summary}")
 
     print(f"\n✓ Results saved to {save_dir}")
     return all_results

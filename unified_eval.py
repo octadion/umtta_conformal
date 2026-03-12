@@ -236,15 +236,20 @@ def extract_and_cache_logits(
         files[f"{method}_cal"] = cal_path
         files[f"{method}_test"] = test_path
 
-    # Load baseline cal logits as TensorDataset for temperature extraction
-    baseline_cal = torch.load(os.path.join(seed_dir, files["baseline_cal"]))
-    baseline_cal_ds = tdata.TensorDataset(
-        baseline_cal["logits"], baseline_cal["labels"]
-    )
-    temperature = extract_temperature(
-        model, baseline_cal_ds, alpha=0.05, batch_size=batch_size,
-    )
-    print(f"\n  Platt temperature: {temperature:.6f}")
+    # Baseline: raw logits (~[-10, +10])
+    # TTA methods: log(softmax(aggregated) + 1e-10) (~[-23, 0])
+    # Each needs its own Platt temperature for correct calibration.
+    temperatures = {}
+    for method in methods:
+        method_cal = torch.load(os.path.join(seed_dir, files[f"{method}_cal"]))
+        method_cal_ds = tdata.TensorDataset(
+            method_cal["logits"], method_cal["labels"]
+        )
+        T = extract_temperature(
+            model, method_cal_ds, alpha=0.05, batch_size=batch_size,
+        )
+        temperatures[method] = float(T)
+        print(f"  Temperature [{method}]: {T:.6f}")
 
     manifest = {
         "seed": seed,
@@ -252,7 +257,8 @@ def extract_and_cache_logits(
         "tta_size": tta_size,
         "cal_size": cal_size,
         "test_size": len(test_set),
-        "temperature": temperature,
+        "temperature": temperatures.get("baseline", 1.0),
+        "temperatures": temperatures,  # per-method temperatures
         "methods": methods,
         "files": files,
         "theta_global_path": "theta_global.pt" if theta_global is not None else None,
@@ -284,6 +290,57 @@ def load_cached_logits(
     logits = data["logits"].numpy()
     labels = data["labels"].numpy().astype(int)
     return logits, labels
+
+
+def recompute_temperatures(
+    model: torch.nn.Module,
+    save_dir: str,
+    seeds: List[int],
+    methods: List[str] = DEFAULT_METHODS,
+    batch_size: int = 64,
+):
+    """
+    """
+    print(f"\n{'=' * 70}")
+    print("RECOMPUTING PER-METHOD TEMPERATURES")
+    print(f"{'=' * 70}")
+
+    for seed in seeds:
+        seed_dir = os.path.join(save_dir, f"seed_{seed}")
+        manifest_path = os.path.join(seed_dir, "manifest.json")
+
+        if not os.path.exists(manifest_path):
+            print(f"[Seed {seed}] No manifest found, skipping")
+            continue
+
+        with open(manifest_path, "r") as f:
+            manifest = json.load(f)
+
+        seed_methods = manifest.get("methods", methods)
+        temperatures = {}
+
+        for method in seed_methods:
+            cal_path = os.path.join(seed_dir, f"{method}_cal.pt")
+            if not os.path.exists(cal_path):
+                print(f"  [Seed {seed}] {method}_cal.pt not found, skipping")
+                continue
+
+            cal_data = torch.load(cal_path, map_location="cpu")
+            cal_ds = tdata.TensorDataset(cal_data["logits"], cal_data["labels"])
+            T = extract_temperature(model, cal_ds, alpha=0.05, batch_size=batch_size)
+            temperatures[method] = float(T)
+
+        # Update manifest
+        manifest["temperatures"] = temperatures
+        manifest["temperature"] = temperatures.get("baseline", 1.0)
+
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+
+        print(f"  [Seed {seed}] Temperatures: " +
+              ", ".join(f"{m}={T:.4f}" for m, T in temperatures.items()))
+
+    print(f"\n✓ Manifests updated. Run --eval_only for Phase B+C.\n")
 
 
 def run_phase_b(
@@ -331,29 +388,38 @@ def run_phase_b(
         with open(manifest_path, "r") as f:
             manifest = json.load(f)
 
-        temperature = manifest["temperature"]
+        temperatures = manifest.get("temperatures", None)
+        if temperatures is None:
+            single_temp = manifest["temperature"]
+            temperatures = {m: single_temp for m in methods}
+            print(f"  WARNING: Using single temperature {single_temp:.6f} for all methods")
+            print(f"  Re-run Phase A to get per-method temperatures.")
 
         if verbose:
             print(f"\n{'=' * 70}")
             print(f"[Seed {seed}] Phase B: Evaluating "
                   f"({len(methods)} methods × {len(score_names)} scores "
                   f"× {len(alpha_values)} alphas)")
-            print(f"  Temperature: {temperature:.6f}")
+            for m in methods:
+                T = temperatures.get(m, temperatures.get("baseline", 1.0))
+                print(f"  Temperature [{m}]: {T:.6f}")
             print(f"{'=' * 70}")
 
         seed_results = {}
 
         for method in methods:
+            method_temp = temperatures.get(method, temperatures.get("baseline", 1.0))
+
             if verbose:
-                print(f"\n  Method: {method}")
+                print(f"\n  Method: {method}  (T={method_temp:.6f})")
 
             # Load cached logits
             cal_logits, cal_labels = load_cached_logits(seed_dir, method, "cal")
             test_logits, test_labels = load_cached_logits(seed_dir, method, "test")
 
-            # Compute confidence scores once (for worst-slab analysis)
+            # Compute confidence scores with this method's temperature
             confidence_scores = compute_confidence_scores(
-                test_logits, temperature=temperature,
+                test_logits, temperature=method_temp,
             )
 
             method_results = {}
@@ -371,7 +437,7 @@ def run_phase_b(
 
                 for alpha in alpha_values:
                     engine = ConformalEngine(
-                        score_fn, alpha=alpha, temperature=temperature,
+                        score_fn, alpha=alpha, temperature=method_temp,
                     )
                     engine.calibrate(cal_logits, cal_labels)
                     result = engine.evaluate(test_logits, test_labels)
@@ -617,6 +683,19 @@ def save_phase_b_results(
     print(f"Phase B results saved to {eval_dir}")
 
 
+class NumpySafeEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        elif isinstance(obj, (np.floating,)):
+            return float(obj)
+        elif isinstance(obj, (np.bool_,)):
+            return bool(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return super().default(obj)
+
+
 def save_phase_c_summary(stats: Dict, save_dir: str):
     """
     Save Phase C statistical test summaries as JSON-serializable tables.
@@ -632,26 +711,25 @@ def save_phase_c_summary(stats: Dict, save_dir: str):
                 pc = ms_report.pooled_comparison
                 rows.append({
                     "baseline": bname,
-                    "mean_delta": pc.bootstrap.mean_delta,
-                    "ci_lower": pc.bootstrap.ci_lower,
-                    "ci_upper": pc.bootstrap.ci_upper,
-                    "bootstrap_p": pc.bootstrap.p_value,
-                    "wilcoxon_p": pc.wilcoxon.p_value,
-                    "cohens_d": pc.effect_size.cohens_d,
-                    "effect_magnitude": pc.effect_size.magnitude,
-                    "pct_improvement": pc.effect_size.pct_improvement,
-                    "win_rate": pc.win_rate.win_rate,
-                    "n_seeds": ms_report.n_seeds,
-                    "seed_t_pvalue": ms_report.seed_level_t_pvalue,
-                    "significant_005": pc.bootstrap.significant,
+                    "mean_delta": float(pc.bootstrap.mean_delta),
+                    "ci_lower": float(pc.bootstrap.ci_lower),
+                    "ci_upper": float(pc.bootstrap.ci_upper),
+                    "bootstrap_p": float(pc.bootstrap.p_value),
+                    "wilcoxon_p": float(pc.wilcoxon.p_value),
+                    "cohens_d": float(pc.effect_size.cohens_d),
+                    "effect_magnitude": str(pc.effect_size.magnitude),
+                    "pct_improvement": float(pc.effect_size.pct_improvement),
+                    "win_rate": float(pc.win_rate.win_rate),
+                    "n_seeds": int(ms_report.n_seeds),
+                    "seed_t_pvalue": float(ms_report.seed_level_t_pvalue),
+                    "significant_005": bool(pc.bootstrap.significant),
                 })
 
             fname = f"{score_name}_a{alpha}_summary.json"
             with open(os.path.join(summary_dir, fname), "w") as f:
-                json.dump(rows, f, indent=2)
+                json.dump(rows, f, indent=2, cls=NumpySafeEncoder)
 
     print(f"Phase C summaries saved to {summary_dir}")
-
 
 def generate_main_table(
     all_results: Dict,
@@ -849,37 +927,235 @@ def run_full_pipeline(
     with open(os.path.join(save_dir, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
 
-    print("\n" + "#" * 75)
-    print("# PHASE A: LOGIT EXTRACTION")
-    print("#" * 75)
+    import gc
 
-    for seed in seeds:
-        extract_and_cache_logits(
-            model=model,
-            validation_set=validation_set,
-            test_set=test_set,
-            seed=seed,
-            save_dir=save_dir,
-            methods=methods,
-            batch_size=batch_size,
-            force_recompute=force_recompute,
+    drive_checkpoint_dir = None
+    if os.path.isdir("/content/drive/MyDrive"):
+        drive_checkpoint_dir = os.path.join(
+            "/content/drive/MyDrive",
+            f"umtta_checkpoint_{os.path.basename(save_dir)}",
         )
+        os.makedirs(drive_checkpoint_dir, exist_ok=True)
+        print(f"  Checkpoints → {drive_checkpoint_dir}")
+    else:
+        print("  WARNING: Google Drive not mounted. No crash recovery.")
 
-    print("\n" + "#" * 75)
-    print("# PHASE B: EVALUATION")
+    all_results = {}
+    completed_seeds = set()
+
+    if drive_checkpoint_dir:
+        for seed in seeds:
+            ckpt_path = os.path.join(drive_checkpoint_dir, f"seed_{seed}.pkl")
+            if os.path.exists(ckpt_path):
+                try:
+                    with open(ckpt_path, "rb") as f:
+                        all_results[seed] = pickle.load(f)
+                    completed_seeds.add(seed)
+                    print(f"  [Seed {seed}] ✓ Restored from checkpoint")
+                except Exception as e:
+                    print(f"  [Seed {seed}] ✗ Checkpoint corrupt: {e}")
+
+    remaining_seeds = [s for s in seeds if s not in completed_seeds]
+    if completed_seeds:
+        print(f"\n  Completed: {sorted(completed_seeds)}")
+        print(f"  Remaining: {remaining_seeds}")
+
+    print("# PHASE A+B: STREAMING EXTRACT & EVALUATE")
+    print(f"# {len(remaining_seeds)}/{len(seeds)} seeds remaining × "
+          f"{len(methods)} methods × {len(score_names)} scores × "
+          f"{len(alpha_values)} alphas")
     print("#" * 75)
 
-    all_results = run_phase_b(
-        save_dir=save_dir,
-        seeds=seeds,
-        methods=methods,
-        score_names=score_names,
-        alpha_values=alpha_values,
-        num_classes=num_classes,
-        verbose=verbose,
-    )
+    for seed in remaining_seeds:
+        seed_t0 = time.time()
+        print(f"\n{'=' * 70}")
+        print(f"[Seed {seed}] Streaming Phase A+B")
+        print(f"{'=' * 70}")
 
-    # Save Phase B
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
+
+        val_size = len(validation_set)
+        tta_size = int(TTA_SPLIT_RATIO * val_size)
+        cal_size = val_size - tta_size
+
+        D_TTA, D_cal = tdata.random_split(
+            validation_set, [tta_size, cal_size],
+            generator=torch.Generator().manual_seed(seed),
+        )
+        print(f"  D_TTA: {len(D_TTA)}, D_cal: {len(D_cal)}, D_test: {len(test_set)}")
+
+        theta_global = None
+        w_umtta, b_umtta = None, None
+
+        needs_learned = any(m in methods for m in ["tta_learned", "umtta"])
+        if needs_learned:
+            print(f"\n  Learning theta_global on D_TTA...")
+            theta_global = learn_global_tta_weights(
+                model, D_TTA, NUM_AUGMENTATIONS,
+                num_epochs=TTA_LEARNING_EPOCHS,
+                lr=TTA_LEARNING_LR,
+                batch_size=batch_size,
+            )
+
+        if "umtta" in methods and theta_global is not None:
+            print(f"  Learning UM-TTA (w, b)...")
+            w_umtta, b_umtta = learn_umtta_parameters(
+                model, D_TTA, NUM_AUGMENTATIONS, theta_global,
+                num_epochs=TTA_LEARNING_EPOCHS,
+                lr=TTA_LEARNING_LR,
+                batch_size=batch_size,
+            )
+
+        seed_dir = os.path.join(save_dir, f"seed_{seed}")
+        os.makedirs(seed_dir, exist_ok=True)
+        if theta_global is not None:
+            torch.save(theta_global, os.path.join(seed_dir, "theta_global.pt"))
+        if w_umtta is not None:
+            with open(os.path.join(seed_dir, "umtta_params.json"), "w") as f:
+                json.dump({"w": w_umtta, "b": b_umtta}, f)
+
+        method_configs = {
+            "baseline": {"tta_method": "none", "tta_params": None},
+            "tta_avg":  {"tta_method": "avg",  "tta_params": None},
+            "tta_learned": {
+                "tta_method": "learned",
+                "tta_params": {"theta_global": theta_global} if theta_global is not None else None,
+            },
+            "umtta": {
+                "tta_method": "umtta",
+                "tta_params": {
+                    "theta_global": theta_global, "w": w_umtta, "b": b_umtta,
+                } if theta_global is not None else None,
+            },
+        }
+
+        seed_results = {}
+
+        for method in methods:
+            cfg = method_configs[method]
+            print(f"\n  [{method}] Extracting logits...")
+            t0 = time.time()
+
+            cal_ds = get_tta_logits_dataset(
+                model, D_cal, NUM_AUGMENTATIONS,
+                tta_method=cfg["tta_method"],
+                tta_params=cfg["tta_params"],
+                batch_size=batch_size,
+            )
+            cal_logits = cal_ds.tensors[0].numpy()
+            cal_labels = cal_ds.tensors[1].numpy().astype(int)
+            del cal_ds
+
+            test_ds = get_tta_logits_dataset(
+                model, test_set, NUM_AUGMENTATIONS,
+                tta_method=cfg["tta_method"],
+                tta_params=cfg["tta_params"],
+                batch_size=batch_size,
+            )
+            test_logits = test_ds.tensors[0].numpy()
+            test_labels = test_ds.tensors[1].numpy().astype(int)
+            del test_ds
+
+            elapsed = time.time() - t0
+            print(f"    Extracted ({elapsed:.1f}s, "
+                  f"cal: {cal_logits.nbytes/1e6:.0f}MB, "
+                  f"test: {test_logits.nbytes/1e6:.0f}MB in RAM)")
+
+            cal_ds_temp = tdata.TensorDataset(
+                torch.from_numpy(cal_logits),
+                torch.from_numpy(cal_labels).long(),
+            )
+            method_temp = float(extract_temperature(
+                model, cal_ds_temp, alpha=0.05, batch_size=batch_size,
+            ))
+            del cal_ds_temp
+            print(f"    Temperature: {method_temp:.6f}")
+
+            confidence_scores = compute_confidence_scores(
+                test_logits, temperature=method_temp,
+            )
+
+            method_results = {}
+            for score_name in score_names:
+                score_fn = make_score_function(
+                    score_name, randomized=True, allow_zero_sets=False,
+                    k_reg=RAPS_K_REG, lambda_reg=RAPS_LAMBDA_REG,
+                )
+                score_results = {}
+
+                for alpha in alpha_values:
+                    engine = ConformalEngine(
+                        score_fn, alpha=alpha, temperature=method_temp,
+                    )
+                    engine.calibrate(cal_logits, cal_labels)
+                    result = engine.evaluate(test_logits, test_labels)
+                    summary = engine.summary(result)
+
+                    analyzer = ConditionalCoverageAnalyzer(
+                        prediction_sets=result.prediction_sets,
+                        set_sizes=result.set_sizes,
+                        covered=result.covered,
+                        true_labels=test_labels,
+                        num_classes=num_classes,
+                        alpha=alpha,
+                    )
+                    cond_report = analyzer.full_report(
+                        confidence_scores=confidence_scores,
+                        verbose=False,
+                    )
+
+                    from types import SimpleNamespace
+                    slim_result = SimpleNamespace(
+                        set_sizes=result.set_sizes,   # np.array (n_test,) 
+                        covered=result.covered,        # np.array (n_test,) 
+                    )
+                    del result
+
+                    score_results[alpha] = {
+                        "result": slim_result,
+                        "summary": summary,
+                        "conditional": cond_report,
+                        "confidence_scores": confidence_scores,
+                        "qhat": engine.qhat,
+                    }
+
+                    if verbose:
+                        cc = cond_report["class_conditional"]
+                        ws = cond_report["worst_slab_confidence"]
+                        print(f"    {score_name:>5} α={alpha}: "
+                              f"size={summary['mean_set_size']:.2f}, "
+                              f"cov={summary['marginal_coverage']:.4f}, "
+                              f"worst_cc={cc.worst_coverage:.4f}, "
+                              f"w_slab={ws.worst_slab_coverage:.4f}")
+
+                method_results[score_name] = score_results
+            seed_results[method] = method_results
+
+            del cal_logits, cal_labels, test_logits, test_labels
+            del confidence_scores
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        all_results[seed] = seed_results
+        seed_elapsed = time.time() - seed_t0
+        print(f"\n  [Seed {seed}] ✓ Done in {seed_elapsed/60:.1f} min")
+
+        if drive_checkpoint_dir:
+            ckpt_path = os.path.join(drive_checkpoint_dir, f"seed_{seed}.pkl")
+            with open(ckpt_path, "wb") as f:
+                pickle.dump(seed_results, f)
+            print(f"  💾 Checkpointed to {ckpt_path}")
+
+        gc.collect()
+
+    print(f"\n{'=' * 70}")
+    print(f"All {len(seeds)} seeds complete.")
+    print(f"{'=' * 70}")
+
     save_phase_b_results(
         all_results, save_dir, seeds, methods, score_names, alpha_values,
     )
@@ -960,6 +1236,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Skip Phase A (logit extraction), run B+C only")
     parser.add_argument("--phase_a_only", action="store_true",
                         help="Run Phase A only (logit extraction)")
+    parser.add_argument("--recompute_temps", action="store_true",
+                        help="Re-extract per-method temperatures from cached logits, "
+                             "then run Phase B+C. Does NOT re-extract logits.")
 
     return parser
 
@@ -1051,6 +1330,57 @@ def main():
         else:
             num_classes = 1000
             print(f"  Warning: config.json not found, assuming {num_classes} classes")
+
+        all_results = run_phase_b(
+            save_dir=args.save_dir,
+            seeds=seeds,
+            methods=args.methods,
+            score_names=args.scores,
+            alpha_values=args.alpha,
+            num_classes=num_classes,
+        )
+
+        stats = run_phase_c(
+            all_results=all_results,
+            seeds=seeds,
+            methods=args.methods,
+            score_names=args.scores,
+            alpha_values=args.alpha,
+            n_bootstrap=args.n_bootstrap,
+        )
+
+        save_phase_b_results(
+            all_results, args.save_dir, seeds,
+            args.methods, args.scores, args.alpha,
+        )
+        save_phase_c_summary(stats, args.save_dir)
+
+        generate_main_table(
+            all_results, stats, seeds,
+            args.methods, args.scores, args.alpha,
+        )
+        generate_conditional_coverage_table(
+            all_results, seeds,
+            args.methods, args.scores, args.alpha,
+        )
+        return
+
+    if args.recompute_temps:
+        print("\n[recompute_temps mode] Re-extracting per-method temperatures...")
+        model, full_dataset, num_classes = load_dataset_and_model(args)
+
+        recompute_temperatures(
+            model=model,
+            save_dir=args.save_dir,
+            seeds=seeds,
+            methods=args.methods,
+            batch_size=args.batch_size,
+        )
+
+        del model, full_dataset
+        torch.cuda.empty_cache()
+
+        print("Now running Phase B + C with corrected temperatures...\n")
 
         all_results = run_phase_b(
             save_dir=args.save_dir,
